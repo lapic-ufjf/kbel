@@ -3,6 +3,8 @@
 A framework for **knowledge graph construction from text**: coreference resolution, triple
 extraction, entity linking and disambiguation, together as a pipeline or each on its own.
 
+![KBEL turns text into KIF statements](assets/kbel.svg)
+
 ```python
 from kbel import KBEL
 
