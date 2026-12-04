@@ -1,9 +1,11 @@
 # Copyright 2026 LApIC
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import importlib
 import logging
 from abc import abstractmethod
-from typing import (Any, AsyncIterator, ClassVar, Final)
+from typing import (Any, ClassVar, Final)
 
 from kif_lib import KIF_Object
 
@@ -19,15 +21,27 @@ class Disambiguator:
     Subclasses must implement the `_disambiguate` method, which contains the
     logic to select the correct entity among a list of candidates.
 
+    Plugins are created by name, ``Disambiguator('sim', ...)``. The ones
+    shipped with KBEL (`builtin`) are imported on first use; a custom
+    plugin is available once the module that defines it is imported.
+
+    `adisambiguate` is the async counterpart of `disambiguate`. By default
+    it runs `_disambiguate` in a worker thread; subclasses with a natively
+    async backend (e.g. an LLM client) override `_adisambiguate`.
+
     Parameters:
         strategy_name (str): Name of the disambiguation strategy plugin.
     """
 
-    #: Name of the disambiguation strategy plugin.
     strategy_name: ClassVar[str]
 
-    #: Registry of all available disambiguator plugins.
     registry: Final[dict[str, type['Disambiguator']]] = {}
+
+    builtin: Final[dict[str, str]] = {
+        'naive': 'kbel.disambiguators.naive',
+        'sim': 'kbel.disambiguators.similarity',
+        'llm': 'kbel.disambiguators.llm',
+    }
 
     @classmethod
     def _register(
@@ -49,6 +63,8 @@ class Disambiguator:
         Disambiguator._register(cls, strategy_name)
 
     def __new__(cls, strategy_name: str, *args: Any, **kwargs: Any):
+        if strategy_name not in cls.registry and strategy_name in cls.builtin:
+            importlib.import_module(cls.builtin[strategy_name])
         KIF_Object._check_arg(
             strategy_name,
             strategy_name in cls.registry,
@@ -75,7 +91,6 @@ class Disambiguator:
         Args:
             mention (Mention): The mention to disambiguate.
             candidates (list[Candidate]): Candidate entities.
-            cls (Type[T]): Entity type (Item or Property).
             limit (int, optional): Maximum number of candidates to return. Defaults to 10.
 
         Returns:
@@ -93,21 +108,38 @@ class Disambiguator:
         limit: int = 10,
         *args: Any,
         **kwargs: Any,
-    ) -> AsyncIterator[DisambiguationResult]:
+    ) -> list[DisambiguationResult]:
         """Asynchronously disambiguates a list of candidates.
+
+        Same contract as `disambiguate`, without blocking the event loop.
 
         Args:
             mention (Mention): The mention to disambiguate.
             candidates (list[Candidate]): Candidate entities.
             limit (int, optional): Maximum number of candidates to return. Defaults to 10.
 
-        Yields:
-            AsyncIterator[DisambiguationResult]: Disambiguation results.
+        Returns:
+            list[DisambiguationResult]: List of disambiguation results.
         """
-        results = self.disambiguate(mention, candidates, limit, *args, **kwargs)
+        assert len(candidates) > 0, 'No candidates to disambiguate'
 
-        for result in results:
-            yield result
+        return await self._adisambiguate(mention, candidates, limit, *args, **kwargs)
+
+    async def _adisambiguate(
+        self,
+        mention: Mention,
+        candidates: list[Candidate],
+        limit: int,
+        *args: Any,
+        **kwargs: Any
+    ) -> list[DisambiguationResult]:
+        """Async disambiguation logic.
+
+        The default runs the (blocking) `_disambiguate` in a worker thread.
+        Override it when the strategy has a natively async implementation.
+        """
+        return await asyncio.to_thread(
+            self._disambiguate, mention, candidates, limit, *args, **kwargs)
 
 
     @abstractmethod

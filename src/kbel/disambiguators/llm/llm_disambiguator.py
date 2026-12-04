@@ -50,7 +50,7 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
         model: Optional["BaseChatModel"] = None,
         model_name: Optional[str] = None,
         model_provider: Optional[Literal['ibm', 'openai', 'ollama']] = None,
-        model_params: dict[str, Any] = {},
+        model_params: Optional[dict[str, Any]] = None,
         model_apikey: Optional[str] = None,
         model_endpoint: Optional[str] = None,
     ):
@@ -65,7 +65,7 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
             model_name (Optional[str]): Name of the model to load if `model` is None.
             model_provider (Optional[Literal['ibm', 'openai', 'ollama']]): LLM provider.
             model_params (dict[str, Any]): Additional parameters for building the model.
-            model_apikey (Optional[str]): API key for model access.
+            model_apikey (Optional[str]): API key for model access (not needed by ollama).
             model_endpoint (Optional[str]): Endpoint for the LLM.
             *args: Additional positional arguments for the base Disambiguator.
             **kwargs: Additional keyword arguments for the base Disambiguator.
@@ -82,19 +82,16 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
         assert strategy_name == self.strategy_name
         super().__init__()
 
-        if model:
+        if model is not None:
             self._model = model
         else:
-            assert model_name and model_provider and model_endpoint and model_apikey
-            _model = build_model(
+            self._model = build_model(
                 model_name=model_name,
                 provider=model_provider,
                 endpoint=model_endpoint,
                 apikey=model_apikey,
-                **model_params)
-
-            assert _model
-            self._model = _model
+                **(model_params or {}))
+        self._chains: dict[bool, Any] = {}
 
     @property
     def model(self) -> "BaseChatModel":
@@ -122,100 +119,131 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
             list[DisambiguationResult]: List of disambiguation results.
         """
 
-        assert mention.term, 'Mention term can not be undefined.'
+        chain, inputs = self._prepare(mention, candidates)
+        try:
+            entity_ids = chain.invoke(inputs)
+        except Exception as e:
+            LOG.warning(f'Exceptions occured while disambiguating the term `{mention.term}`: {e}')
+            raise
+        return self._results(mention, candidates, entity_ids, limit)
 
-        assert mention.text, 'Mention text can not be undefined.'
+    async def _adisambiguate(
+        self,
+        mention: Mention,
+        candidates: list[Candidate],
+        limit=100,
+        *args,
+        **kwargs,
+    ) -> list[DisambiguationResult]:
+        """Async version of `_disambiguate`, using the model's native `ainvoke`."""
+        chain, inputs = self._prepare(mention, candidates)
+        try:
+            entity_ids = await chain.ainvoke(inputs)
+        except Exception as e:
+            LOG.warning(f'Exceptions occured while disambiguating the term `{mention.term}`: {e}')
+            raise
+        return self._results(mention, candidates, entity_ids, limit)
 
-        return self.__llm_entity_disambiguation(
-            mention,
-            candidates,
-            limit=limit)
-
-    def __llm_entity_disambiguation(
+    def _prepare(
             self,
             mention: Mention,
             candidates: list[Candidate],
-            limit: Optional[int] = None
-    ) -> list[DisambiguationResult]:
-        """Internal method that executes the LLM-based disambiguation.
-
-        Constructs a prompt with candidates and optional context, invokes the LLM,
-        parses the output, and returns the selected candidate(s).
-
-        Args:
-            mention (Mention): The mention to disambiguate.
-            candidates (list[Candidate]): Candidate entities.
-            limit (Optional[int]): Maximum number of results to return.
+    ) -> tuple[Any, dict[str, Any]]:
+        """Builds the LLM chain and its inputs for a mention.
 
         Returns:
-            list[DisambiguationResult]: List of disambiguation results.
-
-        Raises:
-            ValueError: If the LLM cannot disambiguate the term among the candidates.
+            (chain, inputs): A LangChain runnable (prompt | model | parser)
+            and the variables to invoke it with.
         """
-        assert candidates and len(candidates) > 0, f'No candidates to disambiguate the label `{mention.term}`'
-        try:
-            c_prompt = ''
-            for candidate in candidates:
-                c_prompt += f'        ID: {candidate.id}'
+        assert mention.term, 'Mention term can not be undefined.'
+        assert mention.text, 'Mention text can not be undefined.'
+        assert candidates, f'No candidates to disambiguate the label `{mention.term}`'
 
-                c_label = candidate.label
-                if mention.term:
-                    c_label = c_label.strip()
-                    c_prompt += f'\n        Term: {c_label}'
-                description = candidate.description
-                if description:
-                    description = description.strip()
-                    c_prompt += f'\n        Description: {description}'  # noqa E501
-                c_prompt += '\n\n'
-            s_template = EL_DEFAULT_PROMPT + '\n\nExamples:\n' + EL_DEFAULT_EXAMPLES
-            context_template = 'Context: {context}' if mention.context else ''
-            u_template = dedent(f"""Now follow the format strictly.\n
+        c_prompt = ''.join(
+            f'        ID: C{i}\n        Term: {(c.label or "").strip()}\n'
+            + (f'        Description: {c.description.strip()}\n' if c.description else '')
+            + '\n'
+            for i, c in enumerate(candidates, 1))
+        context = mention.context if mention.context and mention.context != mention.text else None
+        return self._chain(bool(context)), {
+            'context': context,
+            'sentence': mention.text,
+            'term': mention.term,
+            'candidates': c_prompt,
+        }
+
+    def _chain(self, with_context: bool) -> Any:
+        """The prompt | model | parser chain, built once per prompt shape."""
+        if with_context in self._chains:
+            return self._chains[with_context]
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_core.runnables import RunnableLambda
+
+        context_line = '\n    Context: "{context}"' if with_context else ''
+        u_template = dedent(f"""Now follow the format strictly.\n
 Input:
-    Sentence: "{{sentence}}"
+    Sentence: "{{sentence}}"{context_line}
     Term: "{{term}}"
-    {context_template}
 
     Candidates:
 {{candidates}}
 Output:""")
-            from langchain_core.prompts import ChatPromptTemplate
-            promp_template = ChatPromptTemplate.from_messages([
-                ('system', s_template), ('human', u_template)
-            ])
+        prompt_template = ChatPromptTemplate.from_messages([
+            ('system', EL_DEFAULT_PROMPT + '\n\nExamples:\n' + EL_DEFAULT_EXAMPLES),
+            ('human', u_template),
+        ])
+        debug = RunnableLambda(lambda entry: (LOG.debug(entry), entry)[1])
+        chain = self._chains[with_context] = (
+            prompt_template | debug | self.model | debug
+            | CommaSeparatedListOutputParserSet() | debug)
+        return chain
 
-            from langchain_core.runnables import RunnableLambda
+    @staticmethod
+    def _by_answer(candidates: list[Candidate]) -> dict[str, Candidate]:
+        """The answers accepted for each candidate, lowercased.
 
-            debug = RunnableLambda(lambda entry:
-                                    (LOG.debug(entry), entry)[1])
+        The prompt numbers the candidates (``C1``, ``C2``, ...), so the LLM
+        never has to copy an IRI. Answers with the candidate's own id, its
+        IRI or the last part of either (``Q42``) are accepted as well.
+        """
+        by_answer: dict[str, Candidate] = {}
+        for c in candidates:
+            for key in (c.id, c.iri):
+                for form in (key, (key or '').rstrip('/').rsplit('/', 1)[-1]):
+                    if form:
+                        by_answer.setdefault(form.lower(), c)
+        for i, c in enumerate(candidates, 1):
+            by_answer[f'c{i}'] = c
+        return by_answer
 
-            parser = CommaSeparatedListOutputParserSet()
-            chain = (promp_template
-                        | debug
-                        | self.model
-                        | debug
-                        | parser
-                        | debug)
+    @staticmethod
+    def _results(
+            mention: Mention,
+            candidates: list[Candidate],
+            entity_ids: list[str],
+            limit: Optional[int] = None,
+    ) -> list[DisambiguationResult]:
+        """Maps the IDs chosen by the LLM back to the candidates.
 
-            entity_ids = chain.invoke({
-                'context': mention.context,
-                'sentence': mention.text,
-                'term': mention.term,
-                'candidates': c_prompt,
-            })
-            if entity_ids:
-                disamb_entities = []
-                for entity_id in entity_ids:
-                    for c in candidates:
-                        c_id = c.id
-                        if c_id:
-                            if entity_id == c_id:
-                                disamb_entities.append(
-                                    DisambiguationResult(candidate=c))
-                                
-                return disamb_entities[:limit] if limit else disamb_entities
-            raise ValueError(f'Could not disambiguate the term `{mention.term}` among the candidates.')
+        An empty answer (or ``NONE``) means that the LLM found no candidate
+        matching the mention: the result is an empty list.
 
-        except Exception as e:
-            logging.warning(f'Exceptions occured while disambiguating the term `{mention.term}`: {e}')
-            raise e
+        Raises:
+            ValueError: If the LLM answered with ids that are not candidates.
+        """
+        by_answer = LLM_Disambiguator._by_answer(candidates)
+        answers = [i.strip().strip('`"\'[]().') for i in entity_ids]
+        answers = [a for a in answers if a and a.lower() not in ('none', 'null', 'n/a')]
+        chosen: dict[int, Candidate] = {}
+        for answer in answers:
+            candidate = by_answer.get(answer.lower())
+            if candidate is not None:
+                chosen.setdefault(id(candidate), candidate)
+        if chosen:
+            results = [DisambiguationResult(candidate=c) for c in chosen.values()]
+            return results[:limit] if limit else results
+        if not answers:
+            LOG.info('The LLM found no candidate for the term `%s`.', mention.term)
+            return []
+        LOG.warning('term=%r raw_ids=%r candidates=%d', mention.term, entity_ids, len(candidates))
+        raise ValueError(f'Could not disambiguate the term `{mention.term}` among the candidates.')

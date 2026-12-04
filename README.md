@@ -1,175 +1,101 @@
-# Knowledge Base Entity Linking (KBEL)
+<h1 align="center">KBEL</h1>
 
-KBEL is a Python framework for **Knowledge Base Entity Linking**. It identifies candidate entities from one or more knowledge bases and links textual mentions to the most appropriate entity using configurable disambiguation strategies.
+<p align="center">
+  <b>Knowledge graph construction from text</b>
+</p>
 
-The framework is built around three core concepts:
+<p align="center">
+  <a href="https://lapic-ufjf.github.io/kbel/">Documentation</a> ·
+  <a href="https://lapic-ufjf.github.io/kbel/api/kbel/">API reference</a>
+</p>
 
-- **Search**: retrieve candidate entities from a knowledge base.
-- **Disambiguator**: ranks the retrieved candidates according to a given strategy.
-- **KBEL**: orchestrates the entity linking pipeline.
+<p align="center">
+  <img alt="Python 3.11–3.13" src="https://img.shields.io/badge/python-3.11%E2%80%933.13-blue">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-green">
+  <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
+</p>
 
-Current `Search` implementations are built on top of the abstractions provided by [KIF](https://pypi.org/project/kif-lib/), making it easy to integrate multiple knowledge bases while exposing a unified API.
+KBEL turns text into [KIF](https://github.com/PUC-Behring-Institute-for-AI/kif)
+statements linked to knowledge bases such as Wikidata. Coreference resolution,
+triple extraction, entity linking and disambiguation are plugins that work as a
+pipeline or on their own.
 
-See the complete examples in the [demo notebook](./examples/demo.ipynb).
+<p align="center">
+  <img src="docs/assets/kbel.svg" alt="KBEL turns text into KIF statements through a pipeline or a complete solution" width="880">
+</p>
 
----
+## Installation
 
-## Features
-
-- Plugin architecture for both knowledge bases and disambiguation strategies.
-- Support for multiple knowledge bases.
-- Candidate retrieval for both **Items** and **Properties**.
-- Embedding-based semantic disambiguation.
-- LLM-based disambiguation using OpenAI, LangChain-compatible models, or custom providers.
-- Easily extensible through custom plugins.
-
----
-
-## Available Disambiguation Strategies
-
-KBEL currently provides the following strategies:
-
-- **Naive** (`naive`): Returns the top-ranked candidate retrieved from the knowledge base.
-- **Similarity** (`sim`): Ranks candidates according to semantic similarity between the mention context and candidate descriptions.
-- **LLM** (`llm`): Uses a Large Language Model to select the most appropriate candidate given the mention and its context.
-
----
-
-# Installation
-
-Install the core package:
+Requires Python 3.11–3.13.
 
 ```bash
-pip install kbel
+pip install "kbel[similarity,mrebel] @ git+https://github.com/lapic-ufjf/kbel.git"
 ```
 
-Additional dependencies are required for some disambiguation strategies:
+Each plugin has its own extra (`similarity`, `llm`, `mcp`, `mrebel`, ...): see
+[installation](https://lapic-ufjf.github.io/kbel/guides/overview/#installation).
 
-| Strategy | Installation |
-|----------|--------------|
-| Naive | Included in the base installation |
-| Similarity | `pip install "kbel[similarity]"` |
-| LLM | `pip install "kbel[llm]"` |
+## Quick start
 
-If the required optional dependencies are not installed, an `ImportError` will be raised when attempting to instantiate the corresponding disambiguator.
-
----
-
-# Quick Start
+Build a knowledge graph with the pipeline:
 
 ```python
 from kbel import KBEL
-from kbel.disambiguators import Disambiguator
-from kbel.core import Mention, EntityType
 
-kbel = KBEL("wikidata")
+kbel = KBEL('wikidata', disambiguator='sim', extractor='mrebel')
 
-from kbel.disambiguators.naive import NaiveDisambiguator
-kbel.disambiguator = Disambiguator("naive")
-
-mention = Mention(
-    term="Python",
-    text="Python is used for coding.",
-    entity_type=EntityType.ITEM,
-)
-
-results = kbel.link(mention)
-
-for result in results:
-    print(result)
+for statement in kbel.construct('Alan Turing was born on 23 June 1912 in London.'):
+    print(statement)
+# Statement(Item(wd:Q7251), ValueSnak(Property(wd:P569, TimeDatatype()), Time(1912-06-23, DAY)))
+# Statement(Item(wd:Q7251), ValueSnak(Property(wd:P19, ItemDatatype()), Item(wd:Q84)))
 ```
 
----
-
-# Similarity Disambiguator
-
-> **Note:** Install the optional dependencies first:
->
-> ```bash
-> pip install "kbel[similarity]"
-> ```
+Or let a complete solution do it, with any LangChain chat model:
 
 ```python
-from kbel.disambiguators.similarity import SimilarityDisambiguator
-kbel.disambiguator = Disambiguator("sim")
+from kbel import KBEL, Constructor
 
-results = kbel.link(mention)
-
-for result in results:
-    print(result)
+kbel = KBEL('wikidata', constructor=Constructor('llm', model=chat_model))        # model only
+kbel = KBEL('wikidata', constructor=Constructor('mcp-agent', model=chat_model))  # Wikidata MCP agent
 ```
 
----
-
-# LLM Disambiguator
-
-> **Note:** Install the optional dependencies first:
->
-> ```bash
-> pip install "kbel[llm]"
-> ```
-
-Using OpenAI models through LangChain:
+Each task also works alone:
 
 ```python
-from langchain_openai import ChatOpenAI
-import os
+from kbel import KBEL, CoreferenceResolver, Mention, TripleExtractor
 
-model = ChatOpenAI(
-    model="gpt-5.2",
-    api_key=os.environ["LLM_API_KEY"]
-)
+CoreferenceResolver('fastcoref').resolve('Marie Curie was born in Warsaw. She won the Nobel Prize.')
 
-from kbel.disambiguators.llm import LLM_Disambiguator
-kbel.disambiguator = Disambiguator(
-    "llm",
-    model=model
-)
+list(TripleExtractor('mrebel').extract('Marie Curie was born in Warsaw.'))
 
-results = kbel.link(
-    Mention(
-        term="Python",
-        text="Python is used for coding.",
-        entity_type=EntityType.ITEM,
-        context="""
-        Python is a high-level, general-purpose programming language that emphasizes code readability, simplicity, and ease of writing through significant indentation, an extensive standard library, and automatic memory management. Python supports multiple programming paradigms, with a strong emphasis on object-oriented programming.
-        """
-    )
-)
-
-for result in results:
-    print(result)
+KBEL('wikidata', disambiguator='sim').link(
+    Mention(term='Python', text='Python is a programming language.'), limit=1)
 ```
 
----
+## Documentation
 
-## Changing the Knowledge Base
+| Guide | Contents |
+|-------|----------|
+| [Pipeline](https://lapic-ufjf.github.io/kbel/guides/pipeline/) | linking, extraction, statements, iterators, async |
+| [Complete solutions](https://lapic-ufjf.github.io/kbel/guides/constructors/) | `llm`, `mcp-agent`, your own |
+| [Triple extraction](https://lapic-ufjf.github.io/kbel/guides/extractors/) | the extractors and their options |
+| [Coreference](https://lapic-ufjf.github.io/kbel/guides/coreference/) | the resolvers and their options |
+| [Disambiguators](https://lapic-ufjf.github.io/kbel/guides/disambiguators/) · [Knowledge bases](https://lapic-ufjf.github.io/kbel/guides/knowledge_bases/) | linking choices |
+| [Extending](https://lapic-ufjf.github.io/kbel/guides/extending/) | writing plugins |
+| [Evaluation](https://lapic-ufjf.github.io/kbel/guides/evaluation/) | T-REx and DocRED, with results |
 
-The same disambiguation strategy can be used with different knowledge bases.
+The sources are in [`docs/`](./docs); preview them with
+`pip install -e ".[docs]" && mkdocs serve`.
 
-```python
-kbel.knowledge_base= "dbpedia"
+## Development
 
-results = kbel.link(mention)
-
-for result in results:
-    print(result)
+```bash
+pip install -e ".[dev,similarity,llm,mcp,mrebel]"
+make test
+make license-check
 ```
-
----
-
-# Extending KBEL
-
-KBEL is **extensible**. New plugins can be added by subclassing:
-
-- `Disambiguator`
-- `Search` from `kif_lib`
-
-
-Both components are automatically registered and can be instantiated by name.
-
----
 
 ## License
 
-Released under the [Apache-2.0 license](./LICENSE).
+[Apache-2.0](./LICENSE). Some third-party models and tools are non-commercial or
+GPL: see [licenses](https://lapic-ufjf.github.io/kbel/guides/development/#license).
