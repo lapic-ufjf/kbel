@@ -184,6 +184,10 @@ the value is an item (*London*) or a literal (*23 June 1912* became a
 `Time`), depending on the property. See
 [Build statements from a document](#build-statements-from-a-document).
 
+The guides and the API reference are at
+<https://lapic-ufjf.github.io/kbel/> (sources in [`docs/`](./docs); preview them with
+`pip install -e ".[docs]" && mkdocs serve`).
+
 Plugins are referred to by name. The ones shipped with KBEL are loaded the
 first time their name is used.
 
@@ -651,10 +655,10 @@ stages if they are configured.
 
 #### `llm`: an LLM builds the statements by itself
 
-KBEL ships one constructor, `llm`: a LangChain chat model reads the text and
+KBEL ships two constructors, `llm` and `mcp-agent`. With `llm`, a LangChain chat model reads the text and
 writes the statements in the vocabulary of a knowledge base (Wikidata,
 DBpedia, ...) **from its own knowledge**. There is no candidate search and
-no disambiguation: one prompt per paragraph and nothing else, so it is the
+no disambiguation: one prompt per window of text and nothing else, so it is the
 cheapest way to get statements, and as accurate as the model's memory of
 the vocabulary's identifiers.
 
@@ -690,16 +694,23 @@ returns the `prompt | model | parser` chain, and the schema classes
 (`StatementList`, `StatementSpec`, `ValueSpec`) are in
 `kbel.constructors.llm`. Answers that are not valid statements (a
 malformed IRI, an unreadable date or number, a missing value) are dropped.
-Paragraphs are processed concurrently and each one's statements are
-yielded, in order, as soon as it is done.
+Long texts are split into **sliding windows**: whole sentences are packed,
+across paragraphs, into as few windows of at most `max_unit_words` words as
+possible, so a short text is a single call. Each window after the first also
+receives the previous `overlap` sentences as context, to resolve references
+such as "she" across the cut; only the window itself is processed. Windows
+run concurrently and their statements are yielded, in order and without
+repetitions, as soon as each one is done.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `model` | | A LangChain chat model (or the `model_*` options). |
 | `vocabulary` | the search plugin's name | `'wikidata'`, `'dbpedia'` or the name of another vocabulary. Required without a knowledge base. |
 | `iri_prefixes` | | Statements whose entities or properties have other IRIs are dropped (e.g. `['http://www.wikidata.org/']`). |
-| `unit`, `max_unit_words` | `'paragraph'`, `250` | What is processed at a time; long paragraphs are cut between sentences. |
-| `max_concurrency` | `8` | Paragraphs processed at once. |
+| `unit` | `'window'` | What is processed at a time: `'window'` (fewest calls), `'paragraph'` or `'sentence'`. |
+| `max_unit_words` | `750` | Size limit of a window or paragraph. |
+| `overlap` | `2` | Sentences before a window given as context (at most a quarter of `max_unit_words` words). |
+| `max_concurrency` | `8` | Windows processed at once. |
 | `instructions` | | Extra guidance for the prompt (domain, relations of interest, IRI conventions). |
 
 Because nothing checks the identifiers against the base, a model can
@@ -708,6 +719,47 @@ When that matters, prefer the pipeline (extraction + search +
 disambiguation), whose statements are always made of entities the base
 returned. Evaluate it with `--constructor llm` (the `--llm-*` options
 choose the model).
+
+#### `mcp-agent`: an agent looks the identifiers up
+
+`mcp-agent` is a LangChain agent that reads each window, searches the
+entities and properties it needs through an
+[MCP](https://modelcontextprotocol.io) server (by default the
+[Wikidata MCP](https://www.wikidata.org/wiki/Wikidata:MCP)) and then writes
+the statements. KBEL's search and disambiguation are not used.
+
+```bash
+pip install "kbel[mcp] @ git+https://github.com/lapic-ufjf/kbel.git"
+```
+
+```python
+kbel = KBEL('wikidata', constructor=Constructor('mcp-agent', model=chat_model))
+
+for statement in kbel.construct('Marie Curie was born in Warsaw.'):
+    print(statement)
+
+kbel.constructor.traces     # per window: the agent's messages and what was dropped
+```
+
+The model must support tool calling. By default, statements with a Wikidata
+id that no tool returned are dropped, so ids written from memory do not get
+through. It is much more expensive than `llm`: on a two-sentence paragraph
+with `openai/gpt-4.1`, one run took about 54,000 input tokens and 26 s,
+against about 1,000 tokens and 3 s for `llm`. The text goes to the model
+provider and the agent's search terms go to the MCP server.
+
+It takes the options of `llm` (with `max_concurrency` defaulting to `2` and
+`max_unit_words` to `300`, as an agent resends its search results at every
+step) and:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `mcp_url` | the Wikidata MCP | A streamable HTTP MCP server. |
+| `connections` | | Servers in the format of `MultiServerMCPClient`, instead of `mcp_url`. |
+| `tools` | | LangChain tools to use instead of connecting to a server. |
+| `tool_names` | item and property search | Tools given to the agent, or `'all'` (statements, class hierarchy and SPARQL cost many more tokens). Other servers keep all their tools. |
+| `max_steps` | `25` | Agent steps per window; one that needs more gives no statements. |
+| `grounded` | `True` | Drop statements with Wikidata ids that no tool returned. |
 
 To add your own solution, subclass `Constructor` and implement **one** of:
 
