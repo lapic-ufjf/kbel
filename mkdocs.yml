@@ -72,6 +72,7 @@ nav:
       - Coreference resolution: guides/coreference.md
       - Triple extraction: guides/extractors.md
       - Using LLMs: guides/llms.md
+      - HTTP API: guides/http_api.md
       - Data model: guides/data_model.md
       - Extending KBEL: guides/extending.md
       - Evaluation: guides/evaluation.md

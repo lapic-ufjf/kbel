@@ -83,6 +83,7 @@ KBEL('wikidata', disambiguator='sim').link(
 | [Disambiguators](https://lapic-ufjf.github.io/kbel/guides/disambiguators/) · [Knowledge bases](https://lapic-ufjf.github.io/kbel/guides/knowledge_bases/) | linking choices |
 | [Extending](https://lapic-ufjf.github.io/kbel/guides/extending/) | writing plugins |
 | [Evaluation](https://lapic-ufjf.github.io/kbel/guides/evaluation/) | T-REx and DocRED, with results |
+| [HTTP API](https://lapic-ufjf.github.io/kbel/guides/http_api/) | KBEL as a service (FastAPI, Docker) |
 
 The sources are in [`docs/`](./docs); preview them with
 `pip install -e ".[docs]" && mkdocs serve`.
